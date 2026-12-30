@@ -11,13 +11,14 @@ on:
       stage-keys: { description: Stage Keys (Android), type: boolean, default: true }
       stage-toolkit: { description: "STAGE TOOLKIT (Android, Mac y Windows)", type: boolean, default: true }
       easy-notepad: { description: "EASY NOTEPAD (Android, Mac y Windows)", type: boolean, default: true }
+      sistemas: { description: "Qué versiones compilar", type: choice, options: [todas, solo-mac], default: todas }
 
 permissions: { contents: read }
 concurrency: { group: publicar, cancel-in-progress: false }
 
 jobs:
   stage-keys-android:
-    if: inputs.stage-keys
+    if: inputs.stage-keys && inputs.sistemas == 'todas'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env: { JUCE_VERSION: 9.0.7 }
@@ -59,6 +60,7 @@ jobs:
 
   capacitor-android:
     name: "${{ matrix.app }}-android"
+    if: inputs.sistemas == 'todas'
     strategy:
       fail-fast: false
       matrix:
@@ -114,10 +116,8 @@ jobs:
       fail-fast: false
       matrix:
         app: [stage-toolkit, easy-notepad]
-        sistema:
-          - { id: Mac-Apple, os: macos-latest, arq: arm64 }
-          - { id: Mac-Intel, os: macos-latest, arq: x64 }
-          - { id: Windows, os: windows-latest, arq: x64 }
+        # Se usan los equipos Intel de GitHub: compilan para los dos tipos de Mac y suelen tener menos fila.
+        sistema: ${{ fromJSON(inputs.sistemas == 'solo-mac' && '[{"id":"Mac-Apple","os":"macos-15-intel","arq":"arm64"},{"id":"Mac-Intel","os":"macos-15-intel","arq":"x64"}]' || '[{"id":"Mac-Apple","os":"macos-15-intel","arq":"arm64"},{"id":"Mac-Intel","os":"macos-15-intel","arq":"x64"},{"id":"Windows","os":"windows-latest","arq":"x64"}]') }}
     runs-on: ${{ matrix.sistema.os }}
     timeout-minutes: 40
     defaults: { run: { shell: bash } }
@@ -177,7 +177,7 @@ jobs:
             case $app in stage-keys) N="Stage Keys";; stage-toolkit) N="STAGE TOOLKIT";; *) N="EASY NOTEPAD";; esac
             gh release view $app >/dev/null 2>&1 || gh release create $app --title "$N $V" --notes ""
             gh release upload $app "${archivos[@]}" --clobber
-            (cd listos && sha256sum $app-*/*.apk $app-*/*.dmg $app-*/*.exe | sed "s# .*/# #") > sumas.txt
+            gh release view $app --json assets --jq '.assets[] | "\(.digest | sub("sha256:"; ""))  \(.name)"' > sumas.txt
             { echo "$N $V, de Luis Vivas. Descarga gratuita desde https://apps.luis-vivas.com"; echo; echo "SHA-256:"; echo '```'; cat sumas.txt; echo '```'; } > notas.md
             gh release edit $app --title "$N $V" --notes-file notas.md
           done
