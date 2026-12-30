@@ -60,7 +60,7 @@ jobs:
 
   capacitor-android:
     name: "${{ matrix.app }}-android"
-    if: inputs.sistemas == 'todas'
+    if: inputs.sistemas == 'todas' && (inputs.stage-toolkit || inputs.easy-notepad)
     strategy:
       fail-fast: false
       matrix:
@@ -112,6 +112,7 @@ jobs:
 
   escritorio:
     name: "${{ matrix.app }}-${{ matrix.sistema.id }}"
+    if: inputs.stage-toolkit || inputs.easy-notepad
     strategy:
       fail-fast: false
       matrix:
