@@ -1,0 +1,183 @@
+# Compila las apps gratuitas y publica los instaladores en Releases de este repositorio.
+# Solo se corre a mano: Actions › Publicar descargas › Run workflow.
+# Secretos que usa:
+#   LLAVE_ANDROID  llave con la que se firman los APK (la crea "Crear llave Android.command")
+#   LECTURA_APPS   token de GitHub con permiso de solo lectura en los repositorios de las apps
+name: Publicar descargas
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage-keys: { description: Stage Keys (Android), type: boolean, default: true }
+      stage-toolkit: { description: "STAGE TOOLKIT (Android, Mac y Windows)", type: boolean, default: true }
+      easy-notepad: { description: "EASY NOTEPAD (Android, Mac y Windows)", type: boolean, default: true }
+
+permissions: { contents: read }
+concurrency: { group: publicar, cancel-in-progress: false }
+
+jobs:
+  stage-keys-android:
+    if: inputs.stage-keys
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env: { JUCE_VERSION: 9.0.7 }
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: web }
+      - uses: actions/checkout@v4
+        with: { repository: luisvivascreator/stage-keys, token: "${{ secrets.LECTURA_APPS }}", path: app, persist-credentials: false }
+      - run: git clone -q --depth 1 -b $JUCE_VERSION https://github.com/juce-framework/JUCE.git app/JUCE
+      - uses: actions/cache@v4
+        with: { path: ~/projucer, key: projucer-9.0.7-ubuntu24 }
+      - name: Preparar la herramienta de JUCE
+        working-directory: app
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q xvfb libcurl4-openssl-dev libx11-dev libxext-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxcomposite-dev libfreetype-dev libfontconfig1-dev libgl1-mesa-dev libasound2-dev ninja-build
+          if [ ! -x ~/projucer/Projucer ]; then
+            cmake -S JUCE -B /tmp/pj -G Ninja -DJUCE_BUILD_EXTRAS=ON -DCMAKE_BUILD_TYPE=Release && ninja -C /tmp/pj Projucer
+            mkdir -p ~/projucer && cp /tmp/pj/extras/Projucer/Projucer_artefacts/Release/Projucer ~/projucer/
+          fi
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - name: Compilar
+        working-directory: app
+        env: { SK_LLAVE: "${{ github.workspace }}/app/android/llave-pruebas.jks" }
+        run: |
+          V=$(sed -n 's/^project(StageKeys VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt); echo "V=$V" >> $GITHUB_ENV
+          python3 android/generar.py $(python3 ../web/herramientas/codigo.py $V)
+          (cd android && xvfb-run -a ~/projucer/Projucer --resave StageKeys.jucer)
+          (yes || true) | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;28.1.13356709" "cmake;3.22.1" "platforms;android-35" > /dev/null
+          cd android/Builds/Android && rm -f local.properties && chmod +x gradlew && ./gradlew --no-daemon assembleRelease_Release
+      - name: Firmar
+        env: { LLAVE_ANDROID: "${{ secrets.LLAVE_ANDROID }}" }
+        run: |
+          mkdir salida
+          bash web/herramientas/firmar.sh "$(find app/android/Builds/Android/app/build/outputs/apk -name '*.apk' | head -1)" salida/Stage-Keys-Android.apk
+          echo "$V" > salida/version.txt
+      - uses: actions/upload-artifact@v4
+        with: { name: stage-keys-android, path: salida, compression-level: 0, if-no-files-found: error, retention-days: 5 }
+
+  capacitor-android:
+    name: "${{ matrix.app }}-android"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { app: stage-toolkit, archivo: STAGE-TOOLKIT-Android.apk, node: 22, java: 21 }
+          - { app: easy-notepad, archivo: EASY-NOTEPAD-Android.apk, node: 20, java: 17 }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        if: inputs[matrix.app]
+        with: { path: web }
+      - uses: actions/checkout@v4
+        if: inputs[matrix.app]
+        with: { repository: "luisvivascreator/${{ matrix.app }}", token: "${{ secrets.LECTURA_APPS }}", path: app, persist-credentials: false }
+      - uses: actions/setup-node@v4
+        if: inputs[matrix.app]
+        with: { node-version: "${{ matrix.node }}" }
+      - uses: actions/setup-java@v4
+        if: inputs[matrix.app]
+        with: { distribution: temurin, java-version: "${{ matrix.java }}" }
+      - name: Crear el proyecto de Android
+        if: inputs[matrix.app]
+        working-directory: app
+        env: { ELECTRON_SKIP_BINARY_DOWNLOAD: "1", APP: "${{ matrix.app }}" }
+        run: |
+          npm install --no-audit --no-fund
+          if [ "$APP" = stage-toolkit ]; then npm run vendor && npm run www; fi
+          npx cap add android
+          if [ "$APP" = stage-toolkit ]; then pip install -q pillow && python3 scripts/android-iconos.py; else cp -R android-res/. android/app/src/main/res/; fi
+          npx cap sync android
+          V=$(node -p "require('./package.json').version"); echo "V=$V" >> $GITHUB_ENV
+          sed -i "s/versionName \".*\"/versionName \"$V\"/; s/versionCode [0-9]*/versionCode $(python3 ../web/herramientas/codigo.py $V)/" android/app/build.gradle
+          grep -E "versionCode|versionName" android/app/build.gradle
+      - name: Compilar
+        if: inputs[matrix.app]
+        working-directory: app/android
+        run: chmod +x gradlew && ./gradlew assembleRelease --no-daemon
+      - name: Firmar
+        if: inputs[matrix.app]
+        env: { LLAVE_ANDROID: "${{ secrets.LLAVE_ANDROID }}" }
+        run: |
+          mkdir salida
+          bash web/herramientas/firmar.sh "$(find app/android/app/build/outputs/apk/release -name '*.apk' | head -1)" "salida/${{ matrix.archivo }}"
+          echo "$V" > salida/version.txt
+      - uses: actions/upload-artifact@v4
+        if: inputs[matrix.app]
+        with: { name: "${{ matrix.app }}-android", path: salida, compression-level: 0, if-no-files-found: error, retention-days: 5 }
+
+  escritorio:
+    name: "${{ matrix.app }}-${{ matrix.sistema.id }}"
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [stage-toolkit, easy-notepad]
+        sistema:
+          - { id: Mac-Apple, os: macos-latest, arq: arm64 }
+          - { id: Mac-Intel, os: macos-latest, arq: x64 }
+          - { id: Windows, os: windows-latest, arq: x64 }
+    runs-on: ${{ matrix.sistema.os }}
+    timeout-minutes: 40
+    defaults: { run: { shell: bash } }
+    env: { CSC_IDENTITY_AUTO_DISCOVERY: "false", ARQ: "${{ matrix.sistema.arq }}", APP: "${{ matrix.app }}" }
+    steps:
+      - uses: actions/checkout@v4
+        if: inputs[matrix.app]
+        with: { repository: "luisvivascreator/${{ matrix.app }}", token: "${{ secrets.LECTURA_APPS }}", path: app, persist-credentials: false }
+      - uses: actions/setup-node@v4
+        if: inputs[matrix.app]
+        with: { node-version: 20 }
+      - name: Instalar herramientas
+        if: inputs[matrix.app]
+        working-directory: app
+        run: npm install --no-audit --no-fund && npm run vendor --if-present
+      # Sin una firma válida, los Mac con chip Apple dicen que la app "está dañada".
+      # La firma local (-) evita ese error; el aviso de desarrollador sigue saliendo.
+      - name: Mac
+        if: inputs[matrix.app] && runner.os == 'macOS'
+        working-directory: app
+        run: |
+          npx electron-builder --mac dir --$ARQ --publish never
+          A=$(find dist -maxdepth 2 -name '*.app' | head -1); test -n "$A"
+          codesign --force --deep --sign - "$A" && codesign --verify --deep --strict "$A"
+          npx electron-builder --mac dmg --$ARQ --prepackaged "$A" --publish never
+          hdiutil attach -nobrowse -mountpoint /tmp/prueba dist/*.dmg && codesign --verify --deep --strict /tmp/prueba/*.app && hdiutil detach /tmp/prueba
+      - name: Windows
+        if: inputs[matrix.app] && runner.os == 'Windows'
+        working-directory: app
+        run: npx electron-builder --win nsis --x64 --publish never
+      - name: Preparar el archivo
+        if: inputs[matrix.app]
+        working-directory: app
+        run: |
+          mkdir ../salida; N=$(echo "$APP" | tr a-z A-Z)-${{ matrix.sistema.id }}
+          if [ "$RUNNER_OS" = Windows ]; then cp dist/*.exe "../salida/$N.exe"; else cp dist/*.dmg "../salida/$N.dmg"; fi
+          node -p "require('./package.json').version" > ../salida/version.txt
+      - uses: actions/upload-artifact@v4
+        if: inputs[matrix.app]
+        with: { name: "${{ matrix.app }}-${{ matrix.sistema.id }}", path: salida, compression-level: 0, if-no-files-found: error, retention-days: 5 }
+
+  publicar:
+    needs: [stage-keys-android, capacitor-android, escritorio]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    permissions: { contents: write }
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: listos }
+      - name: Subir a Releases
+        env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" }
+        run: |
+          shopt -s nullglob
+          for app in stage-keys stage-toolkit easy-notepad; do
+            archivos=(listos/$app-*/*.apk listos/$app-*/*.dmg listos/$app-*/*.exe); [ ${#archivos[@]} -eq 0 ] && continue
+            V=$(cat listos/$app-*/version.txt | head -1)
+            case $app in stage-keys) N="Stage Keys";; stage-toolkit) N="STAGE TOOLKIT";; *) N="EASY NOTEPAD";; esac
+            gh release view $app >/dev/null 2>&1 || gh release create $app --title "$N $V" --notes ""
+            gh release upload $app "${archivos[@]}" --clobber
+            (cd listos && sha256sum $app-*/*.apk $app-*/*.dmg $app-*/*.exe | sed "s# .*/# #") > sumas.txt
+            { echo "$N $V, de Luis Vivas. Descarga gratuita desde https://apps.luis-vivas.com"; echo; echo "SHA-256:"; echo '```'; cat sumas.txt; echo '```'; } > notas.md
+            gh release edit $app --title "$N $V" --notes-file notas.md
+          done
